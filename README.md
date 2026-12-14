@@ -117,6 +117,7 @@ AGY's built-in `/compact` already handles **in-flight task context** well (prese
 ## Configuration & Requirements
 
 - **Pre-compaction reminder threshold**: Set `AGY_MEMORY_HIGH_WATER_TOKENS` (default `350000`; set `0` to disable).
+- **Consolidation re-reminder cadence**: Set `AGY_MEMORY_CONSOLIDATE_REMIND_TURNS` (default `3` new user turns while `.agents/memory.md` remains over threshold; set `0` for `mtime`-only debounce).
 - **Consolidation thresholds**: Edit `MAX_LINES` (`237`) and `MAX_BYTES` (`23700`) in `.agents/hooks/memory_hook.py` and keep the matching numbers in `.agents/memory.md`, `.agents/rules/memory.md`, and `.agents/skills/memory-consolidate/SKILL.md`.
 - **Multilingual**: The hook is fully UTF-8 safe (`ensure_ascii=False`). Entries inside `.agents/memory.md` can be written in English, Chinese, or any mixed language.
 - **Requirements**: Google Antigravity (AGY) with `.agents/` hooks, rules, and skills enabled; Python 3.10+ as `python3` on `PATH` (stdlib only, zero `pip` installs).

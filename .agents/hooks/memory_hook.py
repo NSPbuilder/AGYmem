@@ -30,6 +30,7 @@ from typing import Any
 MAX_LINES = 237
 MAX_BYTES = 23700  # 23.7 KB (decimal; sits just under AGY's 24,000-byte per-file rule cap)
 DEFAULT_HIGH_WATER_TOKENS = 350_000
+DEFAULT_CONSOLIDATE_REMIND_TURNS = 3
 SUBAGENT_DISPATCH_TTL_SECONDS = 15.0
 SUBAGENT_MAX_TRACKED = 128
 _SUBAGENT_DISPATCH_TOOLS = frozenset({"invoke_subagent", "swarm", "run_workflow"})
@@ -266,12 +267,25 @@ def _format_consolidation_notice(line_count: int, byte_size: int) -> str:
         f"[Memory Consolidation Needed]\n"
         f"`.agents/memory.md` is currently **{line_count} lines / {kb:.2f} KB**, "
         f"exceeding the threshold ({MAX_LINES} lines / {MAX_BYTES / 1000:.1f} KB).\n"
-        f"At the next safe checkpoint, invoke the `memory-consolidate` skill to delegate "
-        f"consolidation to a dedicated `memory-consolidator` subagent (do not write to "
-        f"`.agents/memory.md` concurrently from the main session): read the Format Contract "
-        f"at the top of `.agents/memory.md`, archive finished project memories under "
-        f"`.agents/memory/archive/` with index pointers, distill reusable lessons in causal "
-        f"narrative format, prune obsolete entries, and pass the built-in Critic self-check."
+        f"Finish the current atomic step, then immediately invoke the `memory-consolidate` skill "
+        f"before ending this turn to delegate consolidation to a dedicated `memory-consolidator` "
+        f"subagent (do not write to `.agents/memory.md` concurrently from the main session; if a "
+        f"`memory-consolidator` subagent is already running in the background, wait for it to finish "
+        f"instead of spawning another): read the Format Contract at the top of `.agents/memory.md`, "
+        f"archive finished project memories under `.agents/memory/archive/` with index pointers, "
+        f"distill reusable lessons in single-line causal narrative format, prune obsolete entries, "
+        f"and pass the built-in Critic self-check."
+    )
+
+
+def _format_consolidation_re_reminder(line_count: int, byte_size: int) -> str:
+    kb = byte_size / 1000.0
+    return (
+        f"[Memory Consolidation Reminder]\n"
+        f"`.agents/memory.md` is still over threshold (**{line_count} lines / {kb:.2f} KB**; "
+        f"limit {MAX_LINES} lines / {MAX_BYTES / 1000:.1f} KB). Finish the current atomic step, "
+        f"then immediately invoke `memory-consolidate` before ending this turn (if "
+        f"`memory-consolidator` is already running in the background, wait for it instead of spawning another)."
     )
 
 
@@ -293,6 +307,24 @@ def _high_water_threshold() -> int:
         return max(0, int(raw))
     except ValueError:
         return DEFAULT_HIGH_WATER_TOKENS
+
+
+def _consolidate_remind_turns() -> int:
+    raw = os.environ.get("AGY_MEMORY_CONSOLIDATE_REMIND_TURNS", "").strip()
+    if not raw:
+        return DEFAULT_CONSOLIDATE_REMIND_TURNS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_CONSOLIDATE_REMIND_TURNS
+
+
+def _is_turn_start(hook_input: dict[str, Any]) -> bool:
+    """Return True on the start of a new user turn (handles omitted protojson zero)."""
+    try:
+        return int(hook_input.get("invocationNum", 0) or 0) == 0
+    except (TypeError, ValueError):
+        return False
 
 
 def handle_pre_tool_use(hook_input: dict[str, Any]) -> None:
@@ -348,6 +380,10 @@ def handle_session_start(hook_input: dict[str, Any]) -> None:
     if _is_over_threshold(line_count, byte_size):
         parts.append(_format_consolidation_notice(line_count, byte_size))
         state["last_consolidate_warn_mtime"] = mtime
+        state["over_threshold_turns_since_warn"] = 0
+    else:
+        state["last_consolidate_warn_mtime"] = 0.0
+        state["over_threshold_turns_since_warn"] = 0
 
     _write_json_atomic(state_path, state)
     _emit_inject("\n\n".join(parts))
@@ -366,6 +402,7 @@ def handle_pre_invocation(hook_input: dict[str, Any]) -> None:
         return
 
     text, line_count, byte_size, mtime = mem
+    over_threshold = _is_over_threshold(line_count, byte_size)
     transcript_path = _resolve_transcript_path(hook_input)
     latest_cp, latest_tokens = _scan_transcript(transcript_path)
 
@@ -387,19 +424,33 @@ def handle_pre_invocation(hook_input: dict[str, Any]) -> None:
         )
         state["last_checkpoint_step"] = latest_cp
         dirty = True
-        if _is_over_threshold(line_count, byte_size):
+        if over_threshold:
             parts.append(_format_consolidation_notice(line_count, byte_size))
             state["last_consolidate_warn_mtime"] = mtime
+            state["over_threshold_turns_since_warn"] = 0
             warned_consolidate = True
 
-    # 2. Debounced scale threshold warning (> 237 lines or > 23.7 KB)
-    if (
-        not warned_consolidate
-        and _is_over_threshold(line_count, byte_size)
-        and abs(mtime - last_warn_mtime) > 1e-6
-    ):
-        parts.append(_format_consolidation_notice(line_count, byte_size))
-        state["last_consolidate_warn_mtime"] = mtime
+    # 2. Debounced scale threshold warning (> 237 lines or > 23.7 KB) + periodic turn re-reminder
+    if over_threshold:
+        if not warned_consolidate:
+            if abs(mtime - last_warn_mtime) > 1e-6:
+                parts.append(_format_consolidation_notice(line_count, byte_size))
+                state["last_consolidate_warn_mtime"] = mtime
+                state["over_threshold_turns_since_warn"] = 0
+                dirty = True
+            else:
+                remind_turns = _consolidate_remind_turns()
+                if remind_turns > 0 and _is_turn_start(hook_input):
+                    turns = int(state.get("over_threshold_turns_since_warn", 0) or 0) + 1
+                    if turns >= remind_turns:
+                        parts.append(_format_consolidation_re_reminder(line_count, byte_size))
+                        state["over_threshold_turns_since_warn"] = 0
+                    else:
+                        state["over_threshold_turns_since_warn"] = turns
+                    dirty = True
+    elif last_warn_mtime != 0.0 or int(state.get("over_threshold_turns_since_warn", 0) or 0) != 0:
+        state["last_consolidate_warn_mtime"] = 0.0
+        state["over_threshold_turns_since_warn"] = 0
         dirty = True
 
     # 3. Optional high-token pre-compaction flush reminder (once per compaction epoch)

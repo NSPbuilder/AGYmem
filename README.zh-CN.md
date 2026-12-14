@@ -117,6 +117,7 @@ AGY 内置 `/compact` 对**当前进行中的任务现场**已经处理得比较
 ## 自定义配置与环境要求
 
 - **压缩前高水位提醒**：通过环境变量 `AGY_MEMORY_HIGH_WATER_TOKENS` 调整（默认 `350000`，设为 `0` 可关闭）。
+- **超限复提醒间隔**：通过环境变量 `AGY_MEMORY_CONSOLIDATE_REMIND_TURNS` 调整（`.agents/memory.md` 持续超标时默认每 `3` 个新用户回合温和复提醒一次；设为 `0` 退回纯 `mtime` 去抖）。
 - **整合阈值**：修改 `.agents/hooks/memory_hook.py` 中的 `MAX_LINES`（`237`）和 `MAX_BYTES`（`23700`），并同步更新 `.agents/memory.md`、`.agents/rules/memory.md` 与 `.agents/skills/memory-consolidate/SKILL.md` 中的对应数字。
 - **多语言支持**：Hook 全程 UTF-8（`ensure_ascii=False`），`.agents/memory.md` 中的条目可自由使用中文、英文或中英混写。
 - **运行环境**：启用 `.agents/` 扩展的 Google Antigravity (AGY)；`PATH` 中具备 Python 3.10+（`python3`，仅用标准库，无需 `pip`）。
