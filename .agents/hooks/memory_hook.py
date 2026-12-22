@@ -2,17 +2,21 @@
 """Standalone project-level AGY Memory Hook (Python 3 stdlib only, zero external deps).
 
 Handles:
-- SessionStart: inject .agents/memory.md once for main sessions and check scale thresholds.
-- PreInvocation:
+- --event session_start: inject .agents/memory.md once for main sessions and check scale thresholds.
+- --event pre_invocation:
   1. Detect new AGY compaction records (type == "CHECKPOINT") in transcriptPath
      and idempotently re-inject .agents/memory.md once per checkpoint.
-  2. Detect when .agents/memory.md exceeds 237 lines or 23.7 KB (23,700 bytes)
-     and prompt the agent to invoke the `memory-consolidate` skill (debounced by mtime).
+  2. Detect when .agents/memory.md exceeds 237 lines or 23.7 KB (23,700 bytes),
+     emit a diagnostic breakdown + hotspot notice, and gently re-remind every N
+     new user turns (default 3) if still over threshold.
   3. Optionally remind the agent to persist unsaved decisions/lessons when
      context tokens cross a configurable high-water mark (once per checkpoint epoch).
-- PreToolUse (matcher: "*"):
+- --event pre_tool_use (matcher: "*"):
   Record a short-lived dispatch marker on subagent-spawning tools so newly spawned
   subagent sessions are suppressed from receiving main-session memory injections.
+- --check [--json] [--file PATH] [--project-root DIR] [--before-bytes N]:
+  Standalone, stdin-free deterministic checker for structure, C2, C4, C5, C6,
+  section breakdown, hotspots, and base-floor health lamp.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -31,9 +36,38 @@ MAX_LINES = 237
 MAX_BYTES = 23700  # 23.7 KB (decimal; sits just under AGY's 24,000-byte per-file rule cap)
 DEFAULT_HIGH_WATER_TOKENS = 350_000
 DEFAULT_CONSOLIDATE_REMIND_TURNS = 3
+DEFAULT_ENTRY_SOFT_BYTES = 500
+ARCHIVE_MAX_COUNT = 8
+ARCHIVE_MAX_BYTES = 2400
+C6_TARGET_BYTES = 14500
+C6_PASS_BYTES = 15500
+C6_FREED_MIN_RATIO = 0.25
+C6_MIN_HEADROOM_BYTES = 7500
+FLOOR_HEALTHY_BYTES = 12000
+FLOOR_WATCH_BYTES = 15500
 SUBAGENT_DISPATCH_TTL_SECONDS = 15.0
 SUBAGENT_MAX_TRACKED = 128
 _SUBAGENT_DISPATCH_TOOLS = frozenset({"invoke_subagent", "swarm", "run_workflow"})
+
+_SECTION_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("contract", ("## Format Contract", "## 格式规范")),
+    ("p0", ("## Long-Term Constraints", "## 长期约束")),
+    ("active", ("## Active Project Memory", "## 活跃项目记忆")),
+    ("lessons", ("## Distilled Lessons Learned", "## 提炼的经验教训")),
+    ("archive", ("## Hierarchical Archive Index", "## 分层归档索引")),
+)
+
+_HOT_ENTRY_RE = re.compile(
+    r"^- `\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]` "
+    r"`\[(P[012])\|(active|lesson)\|[^|\]]+\|#[^\]]+\]` "
+    r"\*\*.+?\*\*.*`∵`.*?\S.*?`∴`\s*\S"
+)
+_ARCHIVE_ENTRY_RE = re.compile(
+    r"^- `\[\d{4}-\d{2}-\d{2}\]` "
+    r"`\[P[012]\|archived-ref\|[^|\]]+\|#[^\]]+\]` "
+    r"\*\*.+?\*\*.*`∵`.+`→`\s*`([^`]+)`"
+)
+_ARCHIVE_PATH_FALLBACK_RE = re.compile(r"`([^`]*\.agents/memory/archive/[^`]+\.md)`")
 
 
 def _emit(payload: dict[str, Any]) -> None:
@@ -74,6 +108,11 @@ def _normalize_project_root(p: Path) -> Path:
     return p.parent if p.name == ".agents" else p
 
 
+def _script_project_root() -> Path:
+    parents = Path(__file__).resolve().parents
+    return parents[2] if len(parents) > 2 else parents[-1]
+
+
 def _resolve_project_root(hook_input: dict[str, Any]) -> Path:
     paths = hook_input.get("workspacePaths")
     if isinstance(paths, list) and paths:
@@ -88,30 +127,49 @@ def _resolve_project_root(hook_input: dict[str, Any]) -> Path:
         if p.is_dir():
             return p
     # Fallback: <project>/.agents/hooks/memory_hook.py -> <project>
-    return Path(__file__).resolve().parents[2]
+    return _script_project_root()
 
 
 def _project_hash(project_root: Path) -> str:
     return hashlib.sha256(str(project_root.resolve()).encode("utf-8")).hexdigest()[:12]
 
 
+def _uid_tag() -> str:
+    getuid = getattr(os, "getuid", None)
+    return str(getuid()) if callable(getuid) else "0"
+
+
 def _subagent_marker_paths(project_root: Path) -> tuple[Path, Path]:
     base = Path(tempfile.gettempdir())
     h = _project_hash(project_root)
+    u = _uid_tag()
     return (
-        base / f"agy_memory_subagent_{h}_dispatch.json",
-        base / f"agy_memory_subagent_{h}_sessions.json",
+        base / f"agy_memory_subagent_{u}_{h}_dispatch.json",
+        base / f"agy_memory_subagent_{u}_{h}_sessions.json",
     )
 
 
 def _write_json_atomic(path: Path, data: Any) -> None:
+    tmp_path: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.with_suffix(path.suffix + ".tmp")
-        tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            json.dump(data, fh, ensure_ascii=False, indent=2)
         os.replace(tmp_path, path)
     except Exception:
-        pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 def _is_subagent_session(project_root: Path, hook_input: dict[str, Any]) -> bool:
@@ -173,7 +231,7 @@ def _resolve_state_path(hook_input: dict[str, Any], project_root: Path) -> Path:
         return Path(artifact_dir) / "scratch" / ".agy_memory_hook_state.json"
     conv_id = str(hook_input.get("conversationId", "")).strip() or str(project_root)
     digest = hashlib.sha256(conv_id.encode("utf-8")).hexdigest()[:12]
-    return Path(tempfile.gettempdir()) / f"agy_memory_hook_{digest}.json"
+    return Path(tempfile.gettempdir()) / f"agy_memory_hook_{_uid_tag()}_{digest}.json"
 
 
 def _load_state(state_path: Path) -> dict[str, Any]:
@@ -208,35 +266,30 @@ def _scan_transcript(transcript_path: Path | None) -> tuple[int, int]:
         return 0, 0
 
     latest_checkpoint_step = 0
-    last_planner_line = ""
+    latest_context_tokens = 0
 
     try:
         with transcript_path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                if '"CHECKPOINT"' in line:
-                    try:
-                        obj = json.loads(line)
-                        if obj.get("type") == "CHECKPOINT":
-                            step = int(obj.get("step_index", 0) or 0)
-                            if step > latest_checkpoint_step:
-                                latest_checkpoint_step = step
-                    except Exception:
-                        pass
-                if '"PLANNER_RESPONSE"' in line and '"input_tokens"' in line:
-                    last_planner_line = line
+                has_cp = '"CHECKPOINT"' in line
+                has_pr = '"PLANNER_RESPONSE"' in line and '"input_tokens"' in line
+                if not (has_cp or has_pr):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                rec_type = obj.get("type")
+                if rec_type == "CHECKPOINT":
+                    step = int(obj.get("step_index", 0) or 0)
+                    if step > latest_checkpoint_step:
+                        latest_checkpoint_step = step
+                elif rec_type == "PLANNER_RESPONSE":
+                    inp = int(obj.get("input_tokens", 0) or 0)
+                    cache_read = int(obj.get("cache_read_tokens", 0) or 0)
+                    latest_context_tokens = inp + cache_read
     except Exception:
-        return latest_checkpoint_step, 0
-
-    latest_context_tokens = 0
-    if last_planner_line:
-        try:
-            obj = json.loads(last_planner_line)
-            if obj.get("type") == "PLANNER_RESPONSE":
-                inp = int(obj.get("input_tokens", 0) or 0)
-                cache_read = int(obj.get("cache_read_tokens", 0) or 0)
-                latest_context_tokens = inp + cache_read
-        except Exception:
-            pass
+        return latest_checkpoint_step, latest_context_tokens
 
     return latest_checkpoint_step, latest_context_tokens
 
@@ -261,20 +314,228 @@ def _is_over_threshold(line_count: int, byte_size: int) -> bool:
     return line_count > MAX_LINES or byte_size > MAX_BYTES
 
 
-def _format_consolidation_notice(line_count: int, byte_size: int) -> str:
+def _entry_soft_bytes() -> int:
+    raw = os.environ.get("AGY_MEMORY_ENTRY_SOFT_BYTES", "").strip()
+    if not raw:
+        return DEFAULT_ENTRY_SOFT_BYTES
+    try:
+        return max(100, int(raw))
+    except ValueError:
+        return DEFAULT_ENTRY_SOFT_BYTES
+
+
+def _classify_heading(stripped_line: str) -> str | None:
+    if not stripped_line.startswith("## "):
+        return None
+    for key, prefixes in _SECTION_PREFIXES:
+        if any(stripped_line.startswith(prefix) for prefix in prefixes):
+            return key
+    return "other"
+
+
+def _analyze_memory(text: str, soft_bytes: int | None = None) -> dict[str, Any]:
+    """Single-pass bilingual analyzer for section bytes, active counts, hotspots, and C2/C4 data."""
+    if soft_bytes is None:
+        soft_bytes = _entry_soft_bytes()
+
+    sections: dict[str, dict[str, int]] = {
+        key: {"bytes": 0, "count": 0}
+        for key in ("contract", "p0", "active", "lessons", "archive", "other")
+    }
+    found_headings: set[str] = set()
+    hotspots: list[dict[str, Any]] = []
+    c2_errors: list[dict[str, Any]] = []
+    archive_refs: list[dict[str, Any]] = []
+    lessons_hotspots_count = 0
+
+    current_section = "contract"
+    fence_marker: str | None = None
+    in_html_comment = False
+
+    raw_lines = text.splitlines(keepends=True)
+    for lineno, raw_line in enumerate(raw_lines, 1):
+        stripped = raw_line.strip()
+        line_bytes = len(raw_line.encode("utf-8"))
+
+        if fence_marker is None and not in_html_comment:
+            new_sec = _classify_heading(stripped)
+            if new_sec is not None:
+                current_section = new_sec
+                if new_sec != "other":
+                    found_headings.add(new_sec)
+
+        sections[current_section]["bytes"] += line_bytes
+
+        # 1. Active fenced code block takes precedence over HTML comments
+        if fence_marker is not None:
+            ch = fence_marker[0]
+            if len(stripped) >= len(fence_marker) and set(stripped) == {ch}:
+                fence_marker = None
+            continue
+
+        # 2. Active HTML comment takes precedence over opening new fences
+        if in_html_comment:
+            if "-->" in stripped:
+                in_html_comment = False
+            continue
+
+        # 3. Open fenced code block (CommonMark: backtick fence info cannot contain backticks)
+        m_fence = re.match(r"^(`{3,}|~{3,})(.*)$", stripped)
+        if m_fence:
+            marker, info = m_fence.group(1), m_fence.group(2)
+            if not (marker[0] == "`" and "`" in info):
+                fence_marker = marker
+                continue
+
+        # 4. Open HTML comment
+        if stripped.startswith("<!--"):
+            if "-->" not in stripped:
+                in_html_comment = True
+            continue
+
+        if current_section not in ("p0", "active", "lessons", "archive"):
+            continue
+
+        # Detect disallowed indented sub-bullets (-, *, +) inside memory sections
+        if re.match(r"^[ \t]+[-*+]\s+", raw_line):
+            c2_errors.append(
+                {
+                    "line": lineno,
+                    "section": current_section,
+                    "reason": "indented multi-line sub-bullet not allowed (strictly 1 line per entry)",
+                }
+            )
+            continue
+
+        # Detect alternate top-level bullet markers (* or +)
+        if re.match(r"^[*+]\s+", raw_line):
+            sections[current_section]["count"] += 1
+            c2_errors.append(
+                {
+                    "line": lineno,
+                    "section": current_section,
+                    "reason": "non-standard bullet marker (use `- ` instead of `* ` or `+ `)",
+                }
+            )
+            continue
+
+        if not raw_line.startswith("- "):
+            continue
+
+        sections[current_section]["count"] += 1
+        entry_bytes = len(stripped.encode("utf-8"))
+
+        if current_section in ("p0", "active", "lessons"):
+            if not _HOT_ENTRY_RE.match(stripped):
+                c2_errors.append(
+                    {
+                        "line": lineno,
+                        "section": current_section,
+                        "reason": "malformed single-line causal entry (expected timestamp, [P0|P1|P2|status|actor|#tags], **headline**, `∵`, `∴`)",
+                    }
+                )
+            if entry_bytes > soft_bytes:
+                hotspots.append(
+                    {"line": lineno, "section": current_section, "bytes": entry_bytes}
+                )
+                if current_section == "lessons":
+                    lessons_hotspots_count += 1
+        elif current_section == "archive":
+            m = _ARCHIVE_ENTRY_RE.match(stripped)
+            if m:
+                archive_refs.append({"line": lineno, "path": m.group(1).strip()})
+            else:
+                c2_errors.append(
+                    {
+                        "line": lineno,
+                        "section": "archive",
+                        "reason": "malformed archived-ref pointer (expected `[YYYY-MM-DD]` `[P2|archived-ref|actor|#tag]` **summary** `∵` reason `→` `path`)",
+                    }
+                )
+                fb = _ARCHIVE_PATH_FALLBACK_RE.search(stripped)
+                if fb:
+                    archive_refs.append({"line": lineno, "path": fb.group(1).strip()})
+
+    hotspots.sort(key=lambda item: (-item["bytes"], item["line"]))
+    total_bytes = len(text.encode("utf-8"))
+    total_lines = len(text.splitlines())
+    base_floor_bytes = (
+        sections["contract"]["bytes"]
+        + sections["p0"]["bytes"]
+        + sections["lessons"]["bytes"]
+        + sections["archive"]["bytes"]
+    )
+    if base_floor_bytes < FLOOR_HEALTHY_BYTES:
+        floor_health = "Healthy"
+    elif base_floor_bytes <= FLOOR_WATCH_BYTES:
+        floor_health = "Watch"
+    else:
+        floor_health = "High Floor"
+
+    required_headings = ("contract", "p0", "active", "lessons", "archive")
+    missing_headings = [k for k in required_headings if k not in found_headings]
+
+    return {
+        "total_lines": total_lines,
+        "total_bytes": total_bytes,
+        "soft_bytes": soft_bytes,
+        "sections": sections,
+        "base_floor_bytes": base_floor_bytes,
+        "floor_health": floor_health,
+        "hotspots": hotspots,
+        "lessons_hotspots_count": lessons_hotspots_count,
+        "c2_errors": c2_errors,
+        "archive_refs": archive_refs,
+        "missing_headings": missing_headings,
+    }
+
+
+def _format_diagnostic_lines(analysis: dict[str, Any]) -> str:
+    sec = analysis["sections"]
+    other_part = (
+        f" | Other {sec['other']['bytes'] / 1000:.1f}KB"
+        if sec["other"]["bytes"] > 0
+        else ""
+    )
+    breakdown = (
+        f"Breakdown: Contract {sec['contract']['bytes'] / 1000:.1f}KB | "
+        f"P0 {sec['p0']['bytes'] / 1000:.1f}KB ({sec['p0']['count']}) | "
+        f"Active {sec['active']['bytes'] / 1000:.1f}KB ({sec['active']['count']}) | "
+        f"Lessons {sec['lessons']['bytes'] / 1000:.1f}KB ({sec['lessons']['count']}) | "
+        f"Archive {sec['archive']['bytes'] / 1000:.1f}KB ({sec['archive']['count']}){other_part}"
+    )
+    hotspots = analysis["hotspots"]
+    soft = analysis["soft_bytes"]
+    floor_kb = analysis["base_floor_bytes"] / 1000.0
+    if hotspots:
+        top3 = ", ".join(f"L{h['line']} {h['bytes']}B" for h in hotspots[:3])
+        hotspot_str = f"{len(hotspots)} entries > {soft}B (top: {top3})"
+    else:
+        hotspot_str = f"0 entries > {soft}B"
+    action_hint = (
+        " -> run Step 2.5 lossless P0/Lessons compaction in addition to archiving Active."
+        if analysis["base_floor_bytes"] > FLOOR_WATCH_BYTES
+        else "."
+    )
+    return f"{breakdown}\nHotspots: {hotspot_str}; Base floor = {floor_kb:.1f}KB ({analysis['floor_health']}){action_hint}"
+
+
+def _format_consolidation_notice(
+    line_count: int, byte_size: int, analysis: dict[str, Any] | None = None
+) -> str:
     kb = byte_size / 1000.0
+    diag = f"\n{_format_diagnostic_lines(analysis)}" if analysis is not None else ""
     return (
         f"[Memory Consolidation Needed]\n"
         f"`.agents/memory.md` is currently **{line_count} lines / {kb:.2f} KB**, "
-        f"exceeding the threshold ({MAX_LINES} lines / {MAX_BYTES / 1000:.1f} KB).\n"
+        f"exceeding the threshold ({MAX_LINES} lines / {MAX_BYTES / 1000:.1f} KB).{diag}\n"
         f"Finish the current atomic step, then immediately invoke the `memory-consolidate` skill "
         f"before ending this turn to delegate consolidation to a dedicated `memory-consolidator` "
         f"subagent (do not write to `.agents/memory.md` concurrently from the main session; if a "
         f"`memory-consolidator` subagent is already running in the background, wait for it to finish "
-        f"instead of spawning another): read the Format Contract at the top of `.agents/memory.md`, "
-        f"archive finished project memories under `.agents/memory/archive/` with index pointers, "
-        f"distill reusable lessons in single-line causal narrative format, prune obsolete entries, "
-        f"and pass the built-in Critic self-check."
+        f"instead of spawning another): target `<= {C6_TARGET_BYTES / 1000:.1f} KB`, archive finished "
+        f"Active entries, run Step 2.5 lossless P0/Lessons compaction if needed, and verify with "
+        f"`python3 .agents/hooks/memory_hook.py --check --before-bytes {byte_size}`."
     )
 
 
@@ -378,7 +639,8 @@ def handle_session_start(hook_input: dict[str, Any]) -> None:
     ]
 
     if _is_over_threshold(line_count, byte_size):
-        parts.append(_format_consolidation_notice(line_count, byte_size))
+        analysis = _analyze_memory(text)
+        parts.append(_format_consolidation_notice(line_count, byte_size, analysis))
         state["last_consolidate_warn_mtime"] = mtime
         state["over_threshold_turns_since_warn"] = 0
     else:
@@ -410,7 +672,8 @@ def handle_pre_invocation(hook_input: dict[str, Any]) -> None:
     state = _load_state(state_path)
     last_cp = int(state.get("last_checkpoint_step", 0) or 0)
     last_warn_mtime = float(state.get("last_consolidate_warn_mtime", 0.0) or 0.0)
-    last_hw_cp = int(state.get("last_high_water_checkpoint", -1))
+    raw_hw = state.get("last_high_water_checkpoint")
+    last_hw_cp = int(raw_hw) if raw_hw is not None else -1
 
     parts: list[str] = []
     dirty = False
@@ -425,7 +688,8 @@ def handle_pre_invocation(hook_input: dict[str, Any]) -> None:
         state["last_checkpoint_step"] = latest_cp
         dirty = True
         if over_threshold:
-            parts.append(_format_consolidation_notice(line_count, byte_size))
+            analysis = _analyze_memory(text)
+            parts.append(_format_consolidation_notice(line_count, byte_size, analysis))
             state["last_consolidate_warn_mtime"] = mtime
             state["over_threshold_turns_since_warn"] = 0
             warned_consolidate = True
@@ -434,7 +698,8 @@ def handle_pre_invocation(hook_input: dict[str, Any]) -> None:
     if over_threshold:
         if not warned_consolidate:
             if abs(mtime - last_warn_mtime) > 1e-6:
-                parts.append(_format_consolidation_notice(line_count, byte_size))
+                analysis = _analyze_memory(text)
+                parts.append(_format_consolidation_notice(line_count, byte_size, analysis))
                 state["last_consolidate_warn_mtime"] = mtime
                 state["over_threshold_turns_since_warn"] = 0
                 dirty = True
@@ -470,16 +735,229 @@ def handle_pre_invocation(hook_input: dict[str, Any]) -> None:
         _emit({})
 
 
+def run_check(
+    *,
+    file_arg: str | None,
+    project_root_arg: str | None,
+    before_bytes: int | None,
+    as_json: bool,
+) -> int:
+    """Run deterministic offline/CLI checks (structure, C2, C4, C5, C6) without reading stdin."""
+    if file_arg:
+        memory_path = Path(file_arg)
+    else:
+        base_root = Path(project_root_arg) if project_root_arg else _script_project_root()
+        memory_path = _normalize_project_root(base_root) / ".agents" / "memory.md"
+
+    if project_root_arg:
+        project_root = _normalize_project_root(Path(project_root_arg))
+    elif file_arg and memory_path.resolve().parent.name == ".agents":
+        project_root = memory_path.resolve().parent.parent
+    else:
+        project_root = _script_project_root()
+
+    try:
+        if not memory_path.is_file():
+            err = {"ok": False, "error": f"memory file not found: {memory_path}"}
+            if as_json:
+                _emit(err)
+            else:
+                sys.stdout.write(f"[FAIL] memory file not found: {memory_path}\n")
+            return 1
+        raw = memory_path.read_bytes()
+    except OSError as exc:
+        err = {"ok": False, "error": f"cannot read memory file {memory_path}: {exc}"}
+        if as_json:
+            _emit(err)
+        else:
+            sys.stdout.write(f"[FAIL] cannot read memory file {memory_path}: {exc}\n")
+        return 1
+
+    text = raw.decode("utf-8", errors="replace")
+    analysis = _analyze_memory(text)
+    sec = analysis["sections"]
+    total_lines = analysis["total_lines"]
+    total_bytes = analysis["total_bytes"]
+
+    # Structure check
+    structure_ok = len(analysis["missing_headings"]) == 0
+
+    # C2: single-line causal format
+    c2_ok = len(analysis["c2_errors"]) == 0
+
+    # C4: archive reachability (strictly relative inside .agents/memory/archive/, exists & non-empty)
+    archive_root = (project_root / ".agents" / "memory" / "archive").resolve()
+    c4_errors: list[dict[str, Any]] = []
+    for ref in analysis["archive_refs"]:
+        rel_path = ref["path"]
+        candidate = Path(rel_path)
+        if candidate.is_absolute():
+            c4_errors.append(
+                {
+                    "line": ref["line"],
+                    "path": rel_path,
+                    "reason": "absolute path not allowed (must be relative under .agents/memory/archive/)",
+                }
+            )
+            continue
+        try:
+            target = (project_root / candidate).resolve()
+            if not target.is_relative_to(archive_root):
+                c4_errors.append(
+                    {
+                        "line": ref["line"],
+                        "path": rel_path,
+                        "reason": "path escapes .agents/memory/archive/",
+                    }
+                )
+            elif not target.is_file():
+                c4_errors.append({"line": ref["line"], "path": rel_path, "reason": "file not found"})
+            elif target.stat().st_size == 0:
+                c4_errors.append({"line": ref["line"], "path": rel_path, "reason": "file is empty"})
+        except (OSError, ValueError):
+            c4_errors.append({"line": ref["line"], "path": rel_path, "reason": "invalid or unreadable path"})
+    c4_ok = len(c4_errors) == 0
+
+    # C5: hard budget
+    c5_ok = (total_lines <= MAX_LINES) and (total_bytes <= MAX_BYTES)
+
+    # C6: anti-shallow headroom + strict FLOOR_SATURATED guard
+    valid_before = before_bytes if (before_bytes is not None and before_bytes > 0) else None
+    headroom_bytes = MAX_BYTES - total_bytes
+    freed_bytes = (valid_before - total_bytes) if valid_before is not None else None
+    freed_ratio = (
+        (freed_bytes / valid_before)
+        if (valid_before is not None and freed_bytes is not None)
+        else None
+    )
+    c6_static_pass = total_bytes <= C6_PASS_BYTES
+    c6_delta_pass = (
+        freed_ratio is not None
+        and freed_ratio >= C6_FREED_MIN_RATIO
+        and headroom_bytes >= C6_MIN_HEADROOM_BYTES
+    )
+    p0_plus_contract = sec["contract"]["bytes"] + sec["p0"]["bytes"]
+    if c5_ok and (c6_static_pass or c6_delta_pass):
+        c6_status = "PASS"
+    elif (
+        c5_ok
+        and sec["active"]["count"] == 0
+        and sec["other"]["bytes"] == 0
+        and sec["archive"]["count"] <= ARCHIVE_MAX_COUNT
+        and sec["archive"]["bytes"] <= ARCHIVE_MAX_BYTES
+        and analysis["lessons_hotspots_count"] == 0
+        and p0_plus_contract > C6_PASS_BYTES
+    ):
+        c6_status = "FLOOR_SATURATED"
+    else:
+        c6_status = "FAIL"
+
+    overall_ok = structure_ok and c2_ok and c4_ok and c5_ok and c6_status in ("PASS", "FLOOR_SATURATED")
+
+    result: dict[str, Any] = {
+        "ok": overall_ok,
+        "file": str(memory_path),
+        "total_lines": total_lines,
+        "total_bytes": total_bytes,
+        "headroom_bytes": headroom_bytes,
+        "max_lines": MAX_LINES,
+        "max_bytes": MAX_BYTES,
+        "before_bytes": valid_before,
+        "freed_bytes": freed_bytes,
+        "freed_ratio": round(freed_ratio, 4) if freed_ratio is not None else None,
+        "sections": sec,
+        "base_floor_bytes": analysis["base_floor_bytes"],
+        "p0_plus_contract_bytes": p0_plus_contract,
+        "floor_health": analysis["floor_health"],
+        "soft_bytes": analysis["soft_bytes"],
+        "hotspots": analysis["hotspots"],
+        "checks": {
+            "structure": {"ok": structure_ok, "missing_headings": analysis["missing_headings"]},
+            "c2": {"ok": c2_ok, "errors": analysis["c2_errors"]},
+            "c4": {"ok": c4_ok, "errors": c4_errors},
+            "c5": {"ok": c5_ok, "lines": total_lines, "bytes": total_bytes},
+            "c6": {
+                "status": c6_status,
+                "ok": c6_status in ("PASS", "FLOOR_SATURATED"),
+                "target_bytes": C6_TARGET_BYTES,
+                "pass_bytes": C6_PASS_BYTES,
+                "headroom_bytes": headroom_bytes,
+                "p0_plus_contract_bytes": p0_plus_contract,
+            },
+        },
+    }
+
+    if as_json:
+        _emit(result)
+    else:
+        status_tag = "PASS" if overall_ok else "FAIL"
+        lines_out = [
+            f"[Memory Check: {status_tag}] {total_lines}/{MAX_LINES} lines | {total_bytes}/{MAX_BYTES} bytes ({total_bytes / 1000:.2f} KB, headroom {headroom_bytes / 1000:.2f} KB)",
+            _format_diagnostic_lines(analysis),
+            f"Checks: Structure={'PASS' if structure_ok else 'FAIL'} | C2={'PASS' if c2_ok else 'FAIL'} | C4={'PASS' if c4_ok else 'FAIL'} | C5={'PASS' if c5_ok else 'FAIL'} | C6={c6_status}",
+        ]
+        if c6_status == "FLOOR_SATURATED":
+            lines_out.append(
+                f"Advisory: C6 FLOOR_SATURATED (P0+Contract = {p0_plus_contract / 1000:.2f} KB > {C6_PASS_BYTES / 1000:.1f} KB); do NOT drop P0 — ask the user which P0 constraints can be moved to repo docs."
+            )
+        if not structure_ok:
+            lines_out.append(f"  Missing headings: {', '.join(analysis['missing_headings'])}")
+        for err in analysis["c2_errors"]:
+            lines_out.append(f"  C2 L{err['line']} ({err['section']}): {err['reason']}")
+        for err in c4_errors:
+            lines_out.append(f"  C4 L{err['line']} ({err['path']}): {err['reason']}")
+        if not c5_ok:
+            lines_out.append(
+                f"  C5: exceeds hard budget ({total_lines}/{MAX_LINES} lines, {total_bytes}/{MAX_BYTES} bytes)"
+            )
+        if c6_status == "FAIL":
+            lines_out.append(
+                f"  C6: {total_bytes / 1000:.2f} KB exceeds {C6_PASS_BYTES / 1000:.1f} KB post-consolidation limit (and does not satisfy >=25% freed + >=7.5 KB headroom or FLOOR_SATURATED); archive Active, roll up Archive Index, or run Step 2.5 lossless compaction"
+            )
+        sys.stdout.write("\n".join(lines_out) + "\n")
+        sys.stdout.flush()
+
+    return 0 if overall_ok else 1
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Standalone AGY Project Memory Hook")
-    parser.add_argument(
+    parser = argparse.ArgumentParser(description="Standalone AGY Project Memory Hook & Checker")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
         "--event",
-        required=True,
         choices=("session_start", "pre_invocation", "pre_tool_use"),
+        help="AGY hook lifecycle event (reads JSON payload from stdin).",
+    )
+    mode.add_argument(
+        "--check",
+        action="store_true",
+        help="Run deterministic memory checks (structure, C2, C4, C5, C6) without reading stdin.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON output (with --check).")
+    parser.add_argument("--file", default=None, help="Path to memory.md to inspect (with --check).")
+    parser.add_argument(
+        "--project-root",
+        default=None,
+        help="Project root for resolving relative archive paths (with --check).",
+    )
+    parser.add_argument(
+        "--before-bytes",
+        type=int,
+        default=None,
+        help="Pre-consolidation byte count for C6 freed-ratio check (with --check).",
     )
     args = parser.parse_args()
-    hook_input = _read_stdin_json()
 
+    if args.check:
+        rc = run_check(
+            file_arg=args.file,
+            project_root_arg=args.project_root,
+            before_bytes=args.before_bytes,
+            as_json=args.json,
+        )
+        sys.exit(rc)
+
+    hook_input = _read_stdin_json()
     try:
         if args.event == "session_start":
             handle_session_start(hook_input)

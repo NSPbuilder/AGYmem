@@ -52,12 +52,11 @@ Four decoupled pieces form the full lifecycle:
    - Watches AGY's append-only transcript for new `type: "CHECKPOINT"` steps and re-injects `.agents/memory.md` **exactly once per compaction** (silent on normal turns; zero duplicate spam).
    - Emits an optional once-per-epoch `[Memory Pre-Compaction Reminder]` when `input_tokens + cache_read_tokens` crosses the high-water mark (default `350,000`).
    - Uses a two-layer subagent guard (`PreToolUse` `matcher: "*"` + stdin fields) so spawned subagents (such as read-only critics or the consolidator itself) are not polluted with main-session memory injections.
-4. **Subagent-Delegated Consolidation + Lightweight Critic (`.agents/skills/memory-consolidate/SKILL.md`)**
-   When `.agents/memory.md` exceeds **237 lines or 23.7 KB (`23,700` bytes)** — intentionally right below AGY's 24,000-byte per-file rule cap — the hook emits a debounced `[Memory Consolidation Needed]` notice. The main agent delegates consolidation to a dedicated `memory-consolidator` subagent (keeping main-session context clean):
-   - Protects `P0` hard constraints;
-   - Archives finished project memories to `.agents/memory/archive/<YYYY-MM>-<topic>.md` and adds single-line `[P2|archived-ref|Joint|#archive]` pointers;
-   - Distills cross-phase pitfalls into `## Distilled Lessons Learned` in single-line causal format;
-   - Metabolizes (prunes) obsolete `P2` entries and enforces a 5-point Critic self-check (`C1`–`C5`) before returning.
+4. **Subagent-Delegated Deep Consolidation + `C1`–`C6` Deterministic Check (`.agents/skills/memory-consolidate/SKILL.md`)**
+   When `.agents/memory.md` exceeds **237 lines or 23.7 KB (`23,700` bytes)** — intentionally right below AGY's 24,000-byte per-file rule cap — the hook emits a diagnostic `[Memory Consolidation Needed]` notice with per-section byte breakdown, base-floor health (`Healthy` / `Watch` / `High Floor`), and top-3 oversized hotspot lines. The main agent delegates consolidation to a dedicated `memory-consolidator` subagent (keeping main-session context clean):
+   - Targets **`<= 14.5 KB`** (`>= 38%` headroom) via Step 2.5 lossless base-floor compaction (merging overlapping `P0` constraints without losing any clause and tightening verbose `Lessons`);
+   - Archives finished project memories to `.agents/memory/archive/<YYYY-MM>-<topic>.md` with single-line `[P2|archived-ref|Joint|#archive]` pointers (rolling older pointers into quarterly indexes if `> 8` or `> 2.4 KB`);
+   - Metabolizes (prunes) obsolete `P2` entries and runs `python3 .agents/hooks/memory_hook.py --check --before-bytes <N>` to verify `C1`–`C6` (honestly reporting `FLOOR_SATURATED` instead of dropping `P0` if `P0 + Contract > 15.5 KB`).
 
 ---
 
@@ -104,12 +103,14 @@ AGY's built-in `/compact` already handles **in-flight task context** well (prese
 ├── hooks.json                          # Registers SessionStart, PreInvocation, PreToolUse
 ├── memory.md                           # Self-describing hot memory (single-line causal format)
 ├── hooks/
-│   └── memory_hook.py                  # Standalone Python 3 stdlib hook
+│   └── memory_hook.py                  # Standalone Python 3 stdlib hook & --check CLI
 ├── rules/
 │   └── memory.md                       # Always-on agent memory protocol
 └── skills/
     └── memory-consolidate/
-        └── SKILL.md                    # Subagent-delegated consolidation + C1-C5 critic
+        └── SKILL.md                    # Subagent-delegated deep consolidation + C1-C6 critic
+tests/
+└── test_memory_hook.py                 # Zero-dependency Python 3 unittest suite
 ```
 
 ---
@@ -118,6 +119,8 @@ AGY's built-in `/compact` already handles **in-flight task context** well (prese
 
 - **Pre-compaction reminder threshold**: Set `AGY_MEMORY_HIGH_WATER_TOKENS` (default `350000`; set `0` to disable).
 - **Consolidation re-reminder cadence**: Set `AGY_MEMORY_CONSOLIDATE_REMIND_TURNS` (default `3` new user turns while `.agents/memory.md` remains over threshold; set `0` for `mtime`-only debounce).
+- **Per-entry hotspot threshold**: Set `AGY_MEMORY_ENTRY_SOFT_BYTES` (default `500` bytes for bilingual/CJK safety; English-only teams may tighten to `360`).
+- **Deterministic CLI check & tests**: Run `python3 .agents/hooks/memory_hook.py --check [--json] [--before-bytes N]` anytime to inspect section breakdown, hotspots, base-floor health, and `C2`/`C4`/`C5`/`C6` (note: `C6` checks post-consolidation headroom `<= 15.5 KB` or delta pass, so an active `16–23.7 KB` file naturally reports `C6=FAIL` until consolidated); run `python3 -m unittest discover -s tests` for the full test suite.
 - **Consolidation thresholds**: Edit `MAX_LINES` (`237`) and `MAX_BYTES` (`23700`) in `.agents/hooks/memory_hook.py` and keep the matching numbers in `.agents/memory.md`, `.agents/rules/memory.md`, and `.agents/skills/memory-consolidate/SKILL.md`.
 - **Multilingual**: The hook is fully UTF-8 safe (`ensure_ascii=False`). Entries inside `.agents/memory.md` can be written in English, Chinese, or any mixed language.
 - **Requirements**: Google Antigravity (AGY) with `.agents/` hooks, rules, and skills enabled; Python 3.10+ as `python3` on `PATH` (stdlib only, zero `pip` installs).

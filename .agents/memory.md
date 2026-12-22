@@ -1,52 +1,45 @@
 # Project Memory (Hot Layer)
 
-> Automatically injected by the standalone Memory Hook at `SessionStart` and once after every compaction (`CHECKPOINT`).
+> Auto-injected by the standalone Memory Hook on `SessionStart` and once after every `/compact` (`CHECKPOINT`).
 
 ## Format Contract (Read Before Writing or Consolidating)
 
-Before **appending, editing, or consolidating** this file, any agent MUST read and preserve this **single-line causal narrative format**:
-
-1. **Single-Line Entry Format (Strictly 1 line per entry; no multi-line sub-bullets)**:
-   - Active memory / Distilled lesson (`active` / `lesson`):
+1. **One Line Per Entry** (no multi-line sub-bullets; soft target `<= 360 B` EN / `<= 480 B` CJK, `archived-ref <= 220 B`; never write `> 500 B` single-line essays):
+   - Hot (`active` / `lesson`):
      ```markdown
-     - `[YYYY-MM-DD HH:MM]` `[Weight|Status|Actor|#tags]` **Core Event/Decision** `∵` cause/evidence `∴` constraint/action/takeaway `@scope`
+     - `[YYYY-MM-DD HH:MM]` `[P0|P1|P2|active|lesson|User|Agent|Joint|#tags]` **Core Decision** `∵` cause `∴` action `@scope`
      ```
-   - Archive pointer (`archived-ref`, used only under `## Hierarchical Archive Index`):
+   - Archive pointer (`## Hierarchical Archive Index` only):
      ```markdown
-     - `[YYYY-MM-DD]` `[P2|archived-ref|Joint|#archive]` **Topic summary (date range)** `∵` archive reason `→` `.agents/memory/archive/<YYYY-MM>-<topic>.md`
+     - `[YYYY-MM-DD]` `[P2|archived-ref|Joint|#archive]` **Topic (date range)** `∵` reason `→` `.agents/memory/archive/<YYYY-MM>-<topic>.md`
      ```
-   - Field rules:
-     - **Weight**: `P0` (hard constraint / non-negotiable preference; never pruned by default) | `P1` (key decision / pitfall / active mainline) | `P2` (routine context; first to merge/metabolize)
-     - **Status**: `active` | `lesson` | `archived-ref`; **Actor**: `User` | `Agent` | `Joint`
-     - **Causal chain**: Must include a bolded core headline, `` `∵` `` (because), and `` `∴` `` (therefore). Do not write isolated facts without a cause. `` `@scope` `` is optional.
-2. **Do NOT record**: One-off task chatter, raw command output, temporary debugging logs, or trivial code details easily found via grep.
-3. **Scale Threshold & Consolidation**:
-   - When this file exceeds **237 lines** or **23.7 KB (`23,700` bytes)**, the hook emits `[Memory Consolidation Needed]`.
-   - Trigger the `memory-consolidate` skill (delegated to a dedicated `memory-consolidator` subagent): protect `P0` constraints, **archive finished project memories** to `.agents/memory/archive/<YYYY-MM>-<topic>.md`, **distill reusable lessons learned** into `## Distilled Lessons Learned` in single-line causal format, prune obsolete entries, update `## Hierarchical Archive Index` with single-line `[P2|archived-ref|Joint|#archive]` pointers, and pass the built-in lightweight Critic self-check (`C1`–`C5`).
-4. **Structural Integrity**: Never delete this Format Contract block or the four standard section headings below.
+   - Weights: `P0` hard constraint (never dropped; overlapping `P0`s may be losslessly merged) | `P1` key decision/pitfall | `P2` routine context (prune first). `@scope` optional.
+2. **Do NOT record**: raw logs, one-off chatter, or implementation specs easily linked by path.
+3. **Threshold & Consolidation**: Exceeding **237 lines** or **23.7 KB (`23,700` B)** triggers `memory-consolidate` via `memory-consolidator` subagent (target `<= 14.5 KB`, lossless P0/Lessons compaction, Archive Index rollup `> 8` / `> 2.4 KB`, `C1`–`C6` via `memory_hook.py --check`).
+4. **Structure**: Never delete this contract or the four `##` section headings below.
 
 ---
 
 ## Long-Term Constraints & Preferences
 
-<!-- Record durable user preferences, workflow conventions, and hard constraints (`P0`) here. Example:
-- `[2026-01-15 10:00]` `[P0|active|User|#preference#constraint]` **Keep all hook scripts zero-dependency (Python 3 stdlib only) and free of absolute paths** `∵` `.agents/` is shared across team machines and repositories where hardcoded paths or external packages break portability `∴` use relative hook paths and stdlib-only Python `@.agents/`
+<!-- Durable user preferences & hard constraints (`P0`). Example:
+- `[2026-01-15 10:00]` `[P0|active|User|#preference#constraint]` **Keep hook scripts stdlib-only with relative paths** `∵` `.agents/` is shared across machines where hardcoded paths break portability `∴` use relative hook paths and Python 3 stdlib only `@.agents/`
 -->
 
 ---
 
 ## Active Project Memory
 
-<!-- Record ongoing architectural decisions (`P1`), active milestones, and current handoff context here. Move finished phases to `.agents/memory/archive/` during consolidation. -->
+<!-- Ongoing `P1` decisions and active handoff context. Archive finished phases under `.agents/memory/archive/`. -->
 
 ---
 
 ## Distilled Lessons Learned
 
-<!-- Record cross-phase, reusable engineering lessons and verified platform pitfalls here in single-line causal format (`P0`/`P1`, status `lesson`). -->
+<!-- Reusable cross-phase lessons (`P0`/`P1`, status `lesson`) in single-line causal format. -->
 
 ---
 
 ## Hierarchical Archive Index
 
-> When finished project memories are archived under `.agents/memory/archive/`, maintain a single-line `[P2|archived-ref|Joint|#archive]` pointer here (topic summary, date range, `∵` archive reason, `→` relative path). No archive files yet.
+> Single-line `[P2|archived-ref|Joint|#archive]` pointers to `.agents/memory/archive/*.md` (roll older pointers into `<YYYY>-Q<N>-index.md` if `> 8` or `> 2.4 KB`). No archive files yet.

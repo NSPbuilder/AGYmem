@@ -52,12 +52,11 @@ cp -R .agents /path/to/your-project/
    - 监听 AGY 追加式 transcript 中新增的 `type: "CHECKPOINT"` 记录，每次压缩后**精确补注入一次** `.agents/memory.md`（正常对话轮次完全静默，绝不重复刷屏）。
    - 当上下文（`input_tokens + cache_read_tokens`）达到高水位（默认 `350,000`）时，每个压缩周期提醒一次把尚未落盘的重要结论写入记忆。
    - 内置双层 Subagent 隔离（`PreToolUse` `matcher: "*"` + stdin 子会话字段），避免只读审查或整合 Subagent 被主会话记忆注入干扰。
-4. **Subagent 委派整合 + 轻量 Critic（`.agents/skills/memory-consolidate/SKILL.md`）**
-   当 `.agents/memory.md` 超过 **237 行或 23.7 KB（`23,700` 字节）**（刚好卡在 AGY 单文件 24,000 字节上限之下）时，Hook 会发出按 `mtime` 防抖的 `[Memory Consolidation Needed]` 提醒。主 Agent 派发专职 `memory-consolidator` subagent 在独立上下文完成整理（期间主会话不并发写）：
-   - 保护全部 `P0` 硬约束不丢失、不降级；
-   - 将已结束项目的具体记忆完整归档至 `.agents/memory/archive/<YYYY-MM>-<topic>.md`，并在索引区留下 `[P2|archived-ref|Joint|#archive]` 单行指针；
-   - 将跨阶段可复用踩坑按单行因果格式提炼保留至 `## Distilled Lessons Learned`（提炼的经验教训）；
-   - 优先代谢清理过期/冗余的 `P2` 条目，并强制通过 5 项轻量 Critic 自检（`C1`–`C5`）。
+4. **Subagent 委派深度整合 + `C1`–`C6` 确定性校验（`.agents/skills/memory-consolidate/SKILL.md`）**
+   当 `.agents/memory.md` 超过 **237 行或 23.7 KB（`23,700` 字节）**（刚好卡在 AGY 单文件 24,000 字节上限之下）时，Hook 会发出附带分区字节占用、底座健康灯号（`Healthy` / `Watch` / `High Floor`）与 Top-3 超肥热点行号的 `[Memory Consolidation Needed]` 告警。主 Agent 派发专职 `memory-consolidator` subagent 在独立上下文完成深度整理（期间主会话不并发写）：
+   - 瘦身健康目标收紧至 **`<= 14.5 KB`**（留出 `>= 38%` 呼吸空间），支持 Step 2.5 无损底座压实（在不删弱任何子条款前提下无损合并重叠 `P0`，并精炼 `## Distilled Lessons Learned`）；
+   - 将已结束项目的具体记忆完整归档至 `.agents/memory/archive/<YYYY-MM>-<topic>.md`，并在索引区留下 `[P2|archived-ref|Joint|#archive]` 单行指针（超 `8` 条或 `2.4 KB` 时自动卷叠进季度总索引）；
+   - 优先代谢清理过期/冗余的 `P2` 条目，并运行 `python3 .agents/hooks/memory_hook.py --check --before-bytes <N>` 确定性核验 `C1`–`C6`（若因 `P0 + Contract > 15.5 KB` 确实无法压至 `<= 15.5 KB`，绝不偷删 `P0`，而是诚实上报 `FLOOR_SATURATED`）。
 
 ---
 
@@ -104,12 +103,14 @@ AGY 内置 `/compact` 对**当前进行中的任务现场**已经处理得比较
 ├── hooks.json                          # 注册 SessionStart、PreInvocation、PreToolUse
 ├── memory.md                           # 自描述热记忆文档（单行因果格式）
 ├── hooks/
-│   └── memory_hook.py                  # 独立 Python 3 标准库 Hook 脚本
+│   └── memory_hook.py                  # 独立 Python 3 标准库 Hook & --check 校验 CLI
 ├── rules/
 │   └── memory.md                       # 常驻记忆维护规则
 └── skills/
     └── memory-consolidate/
-        └── SKILL.md                    # Subagent 委派整合 + C1-C5 轻量 Critic
+        └── SKILL.md                    # Subagent 委派深度整合 + C1-C6 轻量 Critic
+tests/
+└── test_memory_hook.py                 # 零依赖 Python 3 unittest 自动化测试套件
 ```
 
 ---
@@ -118,6 +119,8 @@ AGY 内置 `/compact` 对**当前进行中的任务现场**已经处理得比较
 
 - **压缩前高水位提醒**：通过环境变量 `AGY_MEMORY_HIGH_WATER_TOKENS` 调整（默认 `350000`，设为 `0` 可关闭）。
 - **超限复提醒间隔**：通过环境变量 `AGY_MEMORY_CONSOLIDATE_REMIND_TURNS` 调整（`.agents/memory.md` 持续超标时默认每 `3` 个新用户回合温和复提醒一次；设为 `0` 退回纯 `mtime` 去抖）。
+- **单条热点字节门槛**：通过环境变量 `AGY_MEMORY_ENTRY_SOFT_BYTES` 调整（默认 `500` 字节以兼顾中英混排 UTF-8；纯英文团队可收紧至 `360`）。
+- **确定性自检 CLI 与测试套件**：随时运行 `python3 .agents/hooks/memory_hook.py --check [--json] [--before-bytes N]` 查看分区字节、热点行、底座灯号及 `C2`/`C4`/`C5`/`C6` 结果（注：`C6` 校验整理后健康余量 `<= 15.5 KB` 或降幅达标，活跃期内 `16–23.7 KB` 文件报 `C6=FAIL` 属预期行为，整理后即转绿）；运行 `python3 -m unittest discover -s tests` 跑完整测试套件。
 - **整合阈值**：修改 `.agents/hooks/memory_hook.py` 中的 `MAX_LINES`（`237`）和 `MAX_BYTES`（`23700`），并同步更新 `.agents/memory.md`、`.agents/rules/memory.md` 与 `.agents/skills/memory-consolidate/SKILL.md` 中的对应数字。
 - **多语言支持**：Hook 全程 UTF-8（`ensure_ascii=False`），`.agents/memory.md` 中的条目可自由使用中文、英文或中英混写。
 - **运行环境**：启用 `.agents/` 扩展的 Google Antigravity (AGY)；`PATH` 中具备 Python 3.10+（`python3`，仅用标准库，无需 `pip`）。
